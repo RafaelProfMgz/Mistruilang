@@ -5,11 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"mini-ide/internal/ai"
 )
 
 type Data struct {
-	ThemeID       string `json:"themeId,omitempty"`
-	WorkspaceRoot string `json:"workspaceRoot,omitempty"`
+	ThemeID       string      `json:"themeId,omitempty"`
+	WorkspaceRoot string      `json:"workspaceRoot,omitempty"`
+	AI            ai.Settings `json:"ai,omitempty"`
 }
 
 type Store struct {

@@ -10,7 +10,8 @@ const appDirName = "mini-ide"
 type Type string
 
 const (
-	TypeThemes Type = "themes"
+	TypeThemes  Type = "themes"
+	TypePlugins Type = "plugins"
 )
 
 type Home struct {
@@ -53,13 +54,15 @@ func (h *Home) Ensure() error {
 }
 
 func SupportedTypes() []Type {
-	return []Type{TypeThemes}
+	return []Type{TypeThemes, TypePlugins}
 }
 
 func (t Type) Label() string {
 	switch t {
 	case TypeThemes:
 		return "Temas"
+	case TypePlugins:
+		return "Plugins"
 	default:
 		return string(t)
 	}

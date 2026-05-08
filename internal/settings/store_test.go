@@ -1,11 +1,25 @@
 package settings
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"mini-ide/internal/ai"
+)
 
 func TestStoreSaveAndLoad(t *testing.T) {
 	store := NewStore(t.TempDir() + "/settings.json")
 
-	expected := Data{ThemeID: "builtin:vscode-dark", WorkspaceRoot: "/home/user/project"}
+	expected := Data{
+		ThemeID:       "builtin:vscode-dark",
+		WorkspaceRoot: "/home/user/project",
+		AI: ai.Settings{
+			Enabled:  true,
+			Provider: ai.ProviderOllama,
+			Model:    "qwen2.5-coder:7b",
+			BaseURL:  "http://localhost:11434",
+		},
+	}
 	if err := store.Save(expected); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -15,7 +29,7 @@ func TestStoreSaveAndLoad(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 
-	if actual != expected {
+	if !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("unexpected settings: %#v", actual)
 	}
 }

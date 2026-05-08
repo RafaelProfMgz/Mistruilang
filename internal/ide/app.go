@@ -20,10 +20,12 @@ import (
 	fynetheme "fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"mini-ide/internal/ai"
 	"mini-ide/internal/extensions"
 	"mini-ide/internal/git"
 	"mini-ide/internal/runner"
 	"mini-ide/internal/settings"
+	"mini-ide/internal/syntax"
 	ideThemes "mini-ide/internal/themes"
 	"mini-ide/internal/workspace"
 )
@@ -39,12 +41,17 @@ type App struct {
 	fyneApp        fyne.App
 	window         fyne.Window
 	editor         *widget.Entry
+	syntaxPreview  *widget.TextGrid
 	output         *widget.Entry
 	editorHeader   *widget.Label
 	workspaceLabel *widget.Label
 	fileTree       *widget.Tree
-	bottomTabs     *container.AppTabs
+	bottomTabBar   *fyne.Container
+	bottomContent  *fyne.Container
+	bottomTabItems []*bottomTabItem
+	selectedBottom int
 	termInstances  []*fyneterm.Terminal
+	terminalSeq    int
 
 	// sidebar toggle state
 	sidebarContainer *fyne.Container
@@ -67,8 +74,17 @@ type App struct {
 	settingsStore  *settings.Store
 	themeCatalog   *ideThemes.Catalog
 	currentThemeID string
+	syntaxTokens   []syntax.Token
+	syntaxStyles   map[string]widget.TextGridStyle
 	runner         *runner.GoRunner
 	startupErr     error
+}
+
+type bottomTabItem struct {
+	title     string
+	content   fyne.CanvasObject
+	terminal  *fyneterm.Terminal
+	closeable bool
 }
 
 func Run() {
@@ -76,7 +92,7 @@ func Run() {
 }
 
 func newApp() *App {
-	fyneInstance := fyneapp.New()
+	fyneInstance := fyneapp.NewWithID("com.mini-ide.app")
 	window := fyneInstance.NewWindow(baseTitle)
 
 	// Load settings early to restore last workspace.
@@ -94,6 +110,8 @@ func newApp() *App {
 	editor.SetPlaceHolder(initialText)
 	editor.TextStyle = fyne.TextStyle{Monospace: true}
 
+	syntaxPreview := widget.NewTextGrid()
+
 	secondaryEditor := widget.NewMultiLineEntry()
 	secondaryEditor.SetPlaceHolder("Split editor...")
 	secondaryEditor.TextStyle = fyne.TextStyle{Monospace: true}
@@ -106,6 +124,7 @@ func newApp() *App {
 		fyneApp:         fyneInstance,
 		window:          window,
 		editor:          editor,
+		syntaxPreview:   syntaxPreview,
 		secondaryEditor: secondaryEditor,
 		output:          output,
 		editorHeader:    widget.NewLabel("Sem arquivo aberto"),
@@ -127,6 +146,9 @@ func newApp() *App {
 		app.currentThemeID = savedSettings.ThemeID
 	}
 	app.bootstrapTheme()
+	app.editor.OnChanged = func(_ string) {
+		app.updateSyntaxHighlight(true)
+	}
 	app.fileTree = app.newExplorerTree()
 
 	return app
@@ -175,7 +197,7 @@ func (a *App) run() {
 	a.sidebarContainer = container.NewMax(a.explorerPanel)
 
 	// ── Editor area (header with inline actions + split-aware content) ─────
-	a.editorSplitWrap = container.NewMax(a.editor)
+	a.editorSplitWrap = container.NewMax(a.primaryEditorContent())
 
 	editorActions := container.NewHBox(
 		widget.NewButtonWithIcon("", fynetheme.DocumentCreateIcon(), a.newFile),
@@ -195,14 +217,11 @@ func (a *App) run() {
 	problemsLabel := widget.NewLabel("Nenhum problema encontrado.")
 	problemsLabel.Alignment = fyne.TextAlignCenter
 
-	consoleTab := container.NewTabItem("Console", container.NewScroll(a.output))
-	problemsTab := container.NewTabItem("Problemas", container.NewCenter(problemsLabel))
-	a.bottomTabs = container.NewAppTabs(consoleTab, problemsTab)
-	a.bottomTabs.SetTabLocation(container.TabLocationTop)
-
-	// Small icon-only "+" button sits to the right of the tab row.
-	addTermBtn := widget.NewButtonWithIcon("", fynetheme.ContentAddIcon(), a.addTerminal)
-	bottomPanel := container.NewBorder(nil, nil, nil, addTermBtn, a.bottomTabs)
+	a.bottomTabBar = container.NewHBox()
+	a.bottomContent = container.NewMax()
+	a.addBottomTab("Console", container.NewScroll(a.output), nil, false)
+	a.addBottomTab("Problemas", container.NewCenter(problemsLabel), nil, false)
+	bottomPanel := container.NewBorder(container.NewHScroll(a.bottomTabBar), nil, nil, nil, a.bottomContent)
 
 	// Open first terminal automatically (like Zed/VS Code).
 	a.addTerminal()
@@ -328,11 +347,11 @@ func (a *App) loadGitStatus() {
 func (a *App) toggleSplit() {
 	a.splitEnabled = !a.splitEnabled
 	if a.splitEnabled {
-		split := container.NewHSplit(a.editor, a.secondaryEditor)
+		split := container.NewHSplit(a.primaryEditorContent(), a.secondaryEditor)
 		split.Offset = 0.5
 		a.editorSplitWrap.Objects = []fyne.CanvasObject{split}
 	} else {
-		a.editorSplitWrap.Objects = []fyne.CanvasObject{a.editor}
+		a.editorSplitWrap.Objects = []fyne.CanvasObject{a.primaryEditorContent()}
 	}
 	a.editorSplitWrap.Refresh()
 }
@@ -355,10 +374,11 @@ func (a *App) registerShortcuts() {
 }
 
 func (a *App) newFile() {
-	a.editor.SetText("")
 	a.session.Reset()
+	a.editor.SetText("")
 	a.updateWindowTitle()
 	a.updateEditorHeader()
+	a.updateSyntaxHighlight(true)
 	a.fileTree.UnselectAll()
 }
 
@@ -460,10 +480,153 @@ func (a *App) showSettings() {
 			win.Hide()
 			a.openStoreWindow()
 		}),
+		widget.NewButton("Configurar IA", func() {
+			win.Hide()
+			a.openAISettingsWindow()
+		}),
 	)
 
 	win.SetContent(container.NewPadded(content))
 	win.Resize(fyne.NewSize(480, 260))
+	win.Show()
+}
+
+func (a *App) openAISettingsWindow() {
+	win := a.fyneApp.NewWindow("Configurar IA")
+	win.Resize(fyne.NewSize(720, 560))
+
+	stored, _ := a.settingsStore.Load()
+	current := ai.Normalize(stored.AI)
+
+	enabled := widget.NewCheck("Ativar recursos de IA", nil)
+	enabled.SetChecked(current.Enabled)
+
+	status := widget.NewLabel("")
+	status.Wrapping = fyne.TextWrapWord
+
+	presetHelp := widget.NewLabel("")
+	presetHelp.Wrapping = fyne.TextWrapWord
+
+	modelEntry := widget.NewEntry()
+	modelEntry.SetPlaceHolder("Modelo")
+	modelEntry.SetText(current.Model)
+
+	baseURLEntry := widget.NewEntry()
+	baseURLEntry.SetPlaceHolder("URL base")
+	baseURLEntry.SetText(current.BaseURL)
+
+	apiKeyEntry := widget.NewPasswordEntry()
+	apiKeyEntry.SetPlaceHolder("API key")
+	apiKeyEntry.SetText(current.APIKey)
+
+	commandEntry := widget.NewEntry()
+	commandEntry.SetPlaceHolder("Comando do agente externo")
+	commandEntry.SetText(current.Command)
+
+	presetNames := ai.PresetNames()
+	presetSelect := widget.NewSelect(presetNames, nil)
+	if preset, ok := ai.PresetByProvider(current.Provider); ok {
+		presetSelect.SetSelected(preset.Name)
+		presetHelp.SetText(preset.Description)
+	} else if len(presetNames) > 0 {
+		presetSelect.SetSelected(presetNames[0])
+	}
+
+	readSettings := func() ai.Settings {
+		provider := current.Provider
+		if preset, ok := ai.PresetByName(presetSelect.Selected); ok {
+			provider = preset.Provider
+		}
+		return ai.Settings{
+			Enabled:  enabled.Checked,
+			Provider: provider,
+			Model:    modelEntry.Text,
+			BaseURL:  baseURLEntry.Text,
+			APIKey:   apiKeyEntry.Text,
+			Command:  commandEntry.Text,
+		}
+	}
+
+	applyPreset := func(name string) {
+		preset, ok := ai.PresetByName(name)
+		if !ok {
+			return
+		}
+		current.Provider = preset.Provider
+		modelEntry.SetText(preset.Model)
+		baseURLEntry.SetText(preset.BaseURL)
+		commandEntry.SetText(preset.Command)
+		presetHelp.SetText(preset.Description)
+		status.SetText("")
+	}
+	presetSelect.OnChanged = applyPreset
+
+	save := func() error {
+		existing, _ := a.settingsStore.Load()
+		existing.AI = ai.Normalize(readSettings())
+		return a.settingsStore.Save(existing)
+	}
+
+	saveBtn := widget.NewButtonWithIcon("Salvar", fynetheme.DocumentSaveIcon(), func() {
+		if err := save(); err != nil {
+			dialog.ShowError(err, win)
+			return
+		}
+		status.SetText("Configuração de IA salva.")
+	})
+
+	testBtn := widget.NewButtonWithIcon("Testar conexão", fynetheme.ConfirmIcon(), func() {
+		status.SetText("Testando conexão...")
+		settings := ai.Normalize(readSettings())
+		go func() {
+			err := ai.Check(context.Background(), settings)
+			fyne.Do(func() {
+				if err != nil {
+					status.SetText("Falha: " + err.Error())
+					return
+				}
+				status.SetText("Conexão OK.")
+			})
+		}()
+	})
+
+	openAgentBtn := widget.NewButtonWithIcon("Abrir agente CLI", fynetheme.MediaPlayIcon(), func() {
+		settings := ai.Normalize(readSettings())
+		if settings.Provider != ai.ProviderExternalCLI {
+			dialog.ShowInformation("IA", "Selecione 'Agente CLI externo' para abrir um agente no terminal.", win)
+			return
+		}
+		if err := save(); err != nil {
+			dialog.ShowError(err, win)
+			return
+		}
+		a.addCommandTerminal("ai", settings.Command)
+	})
+
+	form := widget.NewForm(
+		widget.NewFormItem("Preset", presetSelect),
+		widget.NewFormItem("Modelo", modelEntry),
+		widget.NewFormItem("URL base", baseURLEntry),
+		widget.NewFormItem("API key", apiKeyEntry),
+		widget.NewFormItem("CLI", commandEntry),
+	)
+
+	content := container.NewBorder(
+		container.NewVBox(
+			widget.NewLabelWithStyle("IA", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			widget.NewLabel("Configure Claude, modelos locais ou endpoints OpenAI-compatible em poucos campos."),
+			widget.NewSeparator(),
+		),
+		container.NewVBox(
+			widget.NewSeparator(),
+			container.NewHBox(saveBtn, testBtn, openAgentBtn),
+			status,
+		),
+		nil, nil,
+		container.NewPadded(container.NewVBox(enabled, presetHelp, form)),
+	)
+
+	win.SetContent(content)
 	win.Show()
 }
 
@@ -496,20 +659,44 @@ func (a *App) saveWorkspaceRoot(root string) {
 }
 
 func (a *App) addTerminal() {
+	a.addCommandTerminal("terminal", "")
+}
+
+func (a *App) addLazyGitTerminal() {
+	a.addCommandTerminal("lazygit", "lazygit")
+}
+
+func (a *App) addLazyDockerTerminal() {
+	a.addCommandTerminal("lazydocker", "lazydocker")
+}
+
+func (a *App) addCommandTerminal(labelPrefix, command string) {
 	workdir := a.session.WorkspaceRoot()
 	if workdir == "" {
 		workdir, _ = os.Getwd()
 	}
 
+	if command != "" {
+		if _, err := exec.LookPath(command); err != nil {
+			dialog.ShowError(fmt.Errorf("%s nao encontrado no PATH", command), a.window)
+			return
+		}
+	}
+
 	t := fyneterm.New()
 	t.SetStartDir(workdir)
 	go func() { _ = t.RunLocalShell() }()
+	if command != "" {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			_, _ = t.Write([]byte(command + "\n"))
+		}()
+	}
 
 	a.termInstances = append(a.termInstances, t)
-	label := fmt.Sprintf("terminal %d", len(a.termInstances))
-	tab := container.NewTabItem(label, t)
-	a.bottomTabs.Append(tab)
-	a.bottomTabs.Select(tab)
+	a.terminalSeq++
+	label := fmt.Sprintf("%s %d", labelPrefix, a.terminalSeq)
+	a.addBottomTab(label, t, t, true)
 }
 
 func (a *App) closeAllTerminals() {
@@ -517,6 +704,102 @@ func (a *App) closeAllTerminals() {
 		t.Exit()
 	}
 	a.termInstances = nil
+}
+
+func (a *App) addBottomTab(title string, content fyne.CanvasObject, terminal *fyneterm.Terminal, closeable bool) {
+	a.bottomTabItems = append(a.bottomTabItems, &bottomTabItem{
+		title:     title,
+		content:   content,
+		terminal:  terminal,
+		closeable: closeable,
+	})
+	a.selectBottomTab(len(a.bottomTabItems) - 1)
+	a.refreshBottomTabBar()
+}
+
+func (a *App) selectBottomTab(index int) {
+	if index < 0 || index >= len(a.bottomTabItems) {
+		return
+	}
+	a.selectedBottom = index
+	if a.bottomContent != nil {
+		a.bottomContent.Objects = []fyne.CanvasObject{a.bottomTabItems[index].content}
+		a.bottomContent.Refresh()
+	}
+	a.refreshBottomTabBar()
+}
+
+func (a *App) closeBottomTab(index int) {
+	if index < 0 || index >= len(a.bottomTabItems) || !a.bottomTabItems[index].closeable {
+		return
+	}
+
+	item := a.bottomTabItems[index]
+	if item.terminal != nil {
+		item.terminal.Exit()
+		a.removeTerminalInstance(item.terminal)
+	}
+
+	a.bottomTabItems = append(a.bottomTabItems[:index], a.bottomTabItems[index+1:]...)
+	if len(a.bottomTabItems) == 0 {
+		a.selectedBottom = -1
+		a.bottomContent.Objects = nil
+		a.bottomContent.Refresh()
+		a.refreshBottomTabBar()
+		return
+	}
+	if a.selectedBottom >= len(a.bottomTabItems) {
+		a.selectedBottom = len(a.bottomTabItems) - 1
+	} else if index < a.selectedBottom {
+		a.selectedBottom--
+	}
+	a.selectBottomTab(a.selectedBottom)
+}
+
+func (a *App) removeTerminalInstance(target *fyneterm.Terminal) {
+	for index, terminal := range a.termInstances {
+		if terminal == target {
+			a.termInstances = append(a.termInstances[:index], a.termInstances[index+1:]...)
+			return
+		}
+	}
+}
+
+func (a *App) refreshBottomTabBar() {
+	if a.bottomTabBar == nil {
+		return
+	}
+
+	objects := make([]fyne.CanvasObject, 0, len(a.bottomTabItems)*2+3)
+	for index, item := range a.bottomTabItems {
+		tabIndex := index
+		tabButton := widget.NewButton(item.title, func() {
+			a.selectBottomTab(tabIndex)
+		})
+		if index == a.selectedBottom {
+			tabButton.Importance = widget.HighImportance
+		} else {
+			tabButton.Importance = widget.MediumImportance
+		}
+		if item.closeable {
+			closeButton := widget.NewButtonWithIcon("", fynetheme.WindowCloseIcon(), func() {
+				a.closeBottomTab(tabIndex)
+			})
+			objects = append(objects, container.NewHBox(tabButton, closeButton))
+		} else {
+			objects = append(objects, tabButton)
+		}
+	}
+
+	objects = append(objects,
+		widget.NewSeparator(),
+		widget.NewButtonWithIcon("", lazyGitIcon(), a.addLazyGitTerminal),
+		widget.NewButtonWithIcon("", lazyDockerIcon(), a.addLazyDockerTerminal),
+		widget.NewButtonWithIcon("", fynetheme.ContentAddIcon(), a.addTerminal),
+	)
+
+	a.bottomTabBar.Objects = objects
+	a.bottomTabBar.Refresh()
 }
 
 func (a *App) openExtensionsTypeDirectory(extensionType extensions.Type) {
@@ -578,10 +861,11 @@ func (a *App) newExplorerTree() *widget.Tree {
 
 func (a *App) openFilePath(path string, data []byte) {
 	a.ensureWorkspaceContains(path)
-	a.editor.SetText(string(data))
 	a.session.Open(path)
+	a.editor.SetText(string(data))
 	a.updateWindowTitle()
 	a.updateEditorHeader()
+	a.updateSyntaxHighlight(true)
 	a.refreshExplorer()
 	a.revealCurrentFile()
 }
@@ -708,6 +992,7 @@ func (a *App) applyThemeByID(themeID string) error {
 
 	a.fyneApp.Settings().SetTheme(descriptor.Theme)
 	a.currentThemeID = descriptor.ID
+	a.refreshSyntaxTheme()
 
 	// Preserve all existing settings when updating theme ID.
 	existing, _ := a.settingsStore.Load()
@@ -723,6 +1008,50 @@ func (a *App) applyThemeByID(themeID string) error {
 	return nil
 }
 
+func (a *App) primaryEditorContent() fyne.CanvasObject {
+	tabs := container.NewAppTabs(
+		container.NewTabItem("Editor", a.editor),
+		container.NewTabItem("Highlight", container.NewScroll(a.syntaxPreview)),
+	)
+	tabs.SetTabLocation(container.TabLocationTop)
+	return tabs
+}
+
+func (a *App) updateSyntaxHighlight(parse bool) {
+	if parse {
+		lexer, _ := syntax.LexerForPath(a.session.CurrentFile())
+		a.syntaxTokens = lexer.Lex(a.editor.Text)
+	}
+	syntax.ApplyTextGrid(a.syntaxPreview, a.editor.Text, a.syntaxTokens, a.syntaxStyles)
+}
+
+func (a *App) refreshSyntaxTheme() {
+	switch a.currentThemeID {
+	case ideThemes.BuiltinVSCodeLightID:
+		a.syntaxStyles = syntax.Styles(syntax.DefaultLightTheme())
+	default:
+		a.syntaxStyles = syntax.Styles(syntax.DefaultDarkTheme())
+	}
+	if a.syntaxPreview != nil {
+		a.updateSyntaxHighlight(false)
+	}
+}
+
+func lazyGitIcon() fyne.Resource {
+	return fynetheme.NewThemedResource(fyne.NewStaticResource("lazygit.svg", []byte(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path fill="#000000" d="M7 3a3 3 0 1 0 1 5.83v6.34A3 3 0 1 0 10 18c0-.35-.06-.69-.17-1H16a5 5 0 0 0 5-5V8.83A3 3 0 1 0 19 6v6a3 3 0 0 1-3 3H9.83A3 3 0 0 0 10 14V8.83A3 3 0 0 0 7 3Zm0 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2Zm12 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2ZM7 17a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"/>
+</svg>`)))
+}
+
+func lazyDockerIcon() fyne.Resource {
+	return fynetheme.NewThemedResource(fyne.NewStaticResource("lazydocker.svg", []byte(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path fill="#000000" d="M3 11h3V8h3v3h2V8h3v3h2V8h3v3h2a5 5 0 0 1-4.9 4H5.2A3.2 3.2 0 0 1 2 11.8V11h1Zm3 2H4.15a1.2 1.2 0 0 0 1.05 1h10.9a3 3 0 0 0 2.24-1H6Zm1-7h2v2H7V6Zm4 0h2v2h-2V6Zm4 0h2v2h-2V6Zm-4-3h2v2h-2V3Z"/>
+  <path fill="#000000" d="M20.5 9.25c.7 0 1.25.55 1.25 1.25s-.55 1.25-1.25 1.25-1.25-.55-1.25-1.25.55-1.25 1.25-1.25Z"/>
+</svg>`)))
+}
+
 func readAllAndClose(reader io.ReadCloser) ([]byte, error) {
 	defer reader.Close()
 	return io.ReadAll(reader)
@@ -736,4 +1065,3 @@ func writeAllAndClose(writer io.WriteCloser, data []byte) error {
 
 	return writer.Close()
 }
-

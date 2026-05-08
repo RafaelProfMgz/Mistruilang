@@ -28,17 +28,20 @@ func TestLocalCatalog_List(t *testing.T) {
 	}
 }
 
-func TestLocalCatalog_ListPlugins_empty(t *testing.T) {
+func TestLocalCatalog_ListPlugins(t *testing.T) {
 	c := store.NewLocalCatalog()
 	items, err := c.List(context.Background(), store.TypePlugin)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// No plugins defined in demo catalog — must return empty, not error.
-	if items == nil {
-		items = []store.Item{}
+	if len(items) == 0 {
+		t.Fatal("expected plugin catalog items, got 0")
 	}
-	_ = items
+	for _, it := range items {
+		if it.Type != store.TypePlugin {
+			t.Errorf("item %q has type %q, want %q", it.ID, it.Type, store.TypePlugin)
+		}
+	}
 }
 
 func TestLocalCatalog_Search(t *testing.T) {
@@ -93,6 +96,31 @@ func TestInstaller_Install_noURL(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Error("theme.json is empty")
+	}
+}
+
+func TestInstaller_InstallPlugin_noURL(t *testing.T) {
+	dir := t.TempDir()
+	ins := store.NewInstaller(dir)
+	item := store.Item{
+		ID: "plugin-prettier", Name: "Prettier Formatter",
+		Type: store.TypePlugin, Author: "Mini IDE",
+	}
+
+	if err := ins.Install(context.Background(), item); err != nil {
+		t.Fatalf("Install returned error: %v", err)
+	}
+	if !ins.IsInstalled(item) {
+		t.Error("expected IsInstalled=true after install")
+	}
+
+	pluginFile := filepath.Join(ins.DestDir(item), "plugin.json")
+	data, err := os.ReadFile(pluginFile)
+	if err != nil {
+		t.Fatalf("plugin.json not found: %v", err)
+	}
+	if len(data) == 0 {
+		t.Error("plugin.json is empty")
 	}
 }
 

@@ -1,6 +1,12 @@
 package ide
 
 import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
@@ -8,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"mini-ide/internal/extensions"
+	"mini-ide/internal/plugins"
 	ideThemes "mini-ide/internal/themes"
 )
 
@@ -51,6 +58,8 @@ func (a *App) extensionsTypeContent(parent fyne.Window, extensionType extensions
 	switch extensionType {
 	case extensions.TypeThemes:
 		return a.newThemeManagerContent(parent)
+	case extensions.TypePlugins:
+		return a.newPluginManagerContent(parent)
 	default:
 		return widget.NewLabel("Tipo de extensão ainda não suportado.")
 	}
@@ -203,5 +212,179 @@ func (a *App) newThemeManagerContent(parent fyne.Window) fyne.CanvasObject {
 		nil,
 		nil,
 		container.NewHSplit(themeList, container.NewPadded(details)),
+	)
+}
+
+func (a *App) newPluginManagerContent(parent fyne.Window) fyne.CanvasObject {
+	catalog := plugins.NewCatalog(a.extensionsHome.Dir(extensions.TypePlugins))
+	var options []plugins.Descriptor
+	currentIndex := 0
+
+	statusLabel := widget.NewLabel("")
+	statusLabel.Wrapping = fyne.TextWrapWord
+
+	nameLabel := widget.NewLabel("")
+	descriptionLabel := widget.NewLabel("")
+	descriptionLabel.Wrapping = fyne.TextWrapWord
+	versionLabel := widget.NewLabel("")
+	authorLabel := widget.NewLabel("")
+	tagsLabel := widget.NewLabel("")
+	tagsLabel.Wrapping = fyne.TextWrapWord
+	pathLabel := widget.NewLabel("")
+	pathLabel.Wrapping = fyne.TextWrapWord
+
+	formatButton := widget.NewButtonWithIcon("Formatar arquivo atual", fynetheme.DocumentSaveIcon(), nil)
+	formatButton.Disable()
+
+	refreshSelection := func() {
+		if len(options) == 0 {
+			nameLabel.SetText("Nenhum plugin instalado")
+			descriptionLabel.SetText("Instale plugins pela Loja de Extensões.")
+			versionLabel.SetText("")
+			authorLabel.SetText("")
+			tagsLabel.SetText("")
+			pathLabel.SetText("")
+			formatButton.Disable()
+			return
+		}
+		if currentIndex < 0 || currentIndex >= len(options) {
+			currentIndex = 0
+		}
+
+		selected := options[currentIndex]
+		nameLabel.SetText(selected.Name)
+		descriptionLabel.SetText(selected.Description)
+		versionLabel.SetText("Versão: " + selected.Version)
+		authorLabel.SetText("Autor: " + selected.Author)
+		tagsLabel.SetText("Tags: " + strings.Join(selected.Tags, ", "))
+		pathLabel.SetText("Local: " + selected.Path)
+
+		if a.session.CurrentFile() != "" {
+			if _, ok := plugins.FormatterCommand(selected.ID, a.session.CurrentFile()); ok {
+				formatButton.Enable()
+				return
+			}
+		}
+		formatButton.Disable()
+	}
+
+	reloadOptions := func(showErrors bool) {
+		loadedOptions, err := catalog.List()
+		options = loadedOptions
+		if showErrors && err != nil {
+			dialog.ShowError(err, parent)
+		} else if err != nil {
+			statusLabel.SetText("Alguns plugins não puderam ser carregados: " + err.Error())
+		} else {
+			statusLabel.SetText("")
+		}
+		if currentIndex >= len(options) {
+			currentIndex = 0
+		}
+		refreshSelection()
+	}
+
+	pluginList := widget.NewList(
+		func() int { return len(options) },
+		func() fyne.CanvasObject {
+			return container.NewVBox(
+				widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				widget.NewLabel(""),
+			)
+		},
+		func(id widget.ListItemID, object fyne.CanvasObject) {
+			if id >= len(options) {
+				return
+			}
+			box := object.(*fyne.Container)
+			box.Objects[0].(*widget.Label).SetText(options[id].Name)
+			box.Objects[1].(*widget.Label).SetText(options[id].ID)
+		},
+	)
+	pluginList.OnSelected = func(id widget.ListItemID) {
+		currentIndex = id
+		refreshSelection()
+	}
+
+	formatButton.OnTapped = func() {
+		if currentIndex < 0 || currentIndex >= len(options) {
+			return
+		}
+		filePath := a.session.CurrentFile()
+		if filePath == "" {
+			dialog.ShowInformation("Formatar", "Abra um arquivo antes de formatar.", parent)
+			return
+		}
+		if err := a.session.Save(a.editor.Text); err != nil {
+			dialog.ShowError(err, parent)
+			return
+		}
+
+		selected := options[currentIndex]
+		statusLabel.SetText("Formatando com " + selected.Name + "...")
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			out, err := plugins.RunFormatter(ctx, selected.ID, filePath)
+			fyne.Do(func() {
+				if err != nil {
+					statusLabel.SetText(fmt.Sprintf("Falha: %v\n%s", err, out))
+					return
+				}
+				data, readErr := os.ReadFile(filePath)
+				if readErr != nil {
+					statusLabel.SetText("Formatado, mas não foi possível recarregar: " + readErr.Error())
+					return
+				}
+				a.editor.SetText(string(data))
+				statusLabel.SetText("Arquivo formatado com " + selected.Name + ".")
+			})
+		}()
+	}
+
+	header := container.NewBorder(
+		nil,
+		nil,
+		widget.NewLabel("Plugins"),
+		container.NewHBox(
+			widget.NewButtonWithIcon("Abrir pasta", fynetheme.FolderOpenIcon(), func() {
+				a.openExtensionsTypeDirectory(extensions.TypePlugins)
+			}),
+			widget.NewButtonWithIcon("Recarregar", fynetheme.ViewRefreshIcon(), func() {
+				reloadOptions(true)
+				pluginList.Refresh()
+			}),
+		),
+		nil,
+	)
+
+	details := container.NewVBox(
+		nameLabel,
+		descriptionLabel,
+		versionLabel,
+		authorLabel,
+		tagsLabel,
+		pathLabel,
+		widget.NewSeparator(),
+		formatButton,
+		statusLabel,
+	)
+
+	reloadOptions(false)
+	pluginList.Refresh()
+	if len(options) > 0 {
+		pluginList.Select(currentIndex)
+	}
+
+	return container.NewBorder(
+		container.NewVBox(
+			header,
+			widget.NewLabel("Plugins instalados ficam em ~/.config/mini-ide/extensions/plugins. Formatadores usam o CLI correspondente quando ele existe no PATH."),
+			widget.NewSeparator(),
+		),
+		nil,
+		nil,
+		nil,
+		container.NewHSplit(pluginList, container.NewPadded(details)),
 	)
 }

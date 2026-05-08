@@ -40,7 +40,7 @@ func (i *Installer) IsInstalled(item Item) bool {
 }
 
 // Install downloads and extracts item. For items with no DownloadURL it writes
-// a starter theme.json so the catalog can load the theme immediately.
+// a starter manifest so the catalog can mark it as installed immediately.
 func (i *Installer) Install(ctx context.Context, item Item) error {
 	dest := i.DestDir(item)
 	if err := os.MkdirAll(dest, 0o755); err != nil {
@@ -48,6 +48,9 @@ func (i *Installer) Install(ctx context.Context, item Item) error {
 	}
 
 	if item.DownloadURL == "" {
+		if item.Type == TypePlugin {
+			return i.writeStarterPlugin(dest, item)
+		}
 		return i.writeStarterTheme(dest, item)
 	}
 
@@ -67,6 +70,23 @@ func (i *Installer) writeStarterTheme(dest string, item Item) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dest, "theme.json"), data, 0o644)
+}
+
+func (i *Installer) writeStarterPlugin(dest string, item Item) error {
+	pluginData := map[string]any{
+		"id":          item.ID,
+		"name":        item.Name,
+		"version":     item.Version,
+		"author":      item.Author,
+		"description": item.Description,
+		"tags":        item.Tags,
+		"status":      "installed-placeholder",
+	}
+	data, err := json.MarshalIndent(pluginData, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dest, "plugin.json"), data, 0o644)
 }
 
 func (i *Installer) downloadAndExtract(ctx context.Context, dest, rawURL string) error {
